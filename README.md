@@ -103,6 +103,81 @@ curl -H "Authorization: Bearer <token>" http://localhost:3000/api/v1/events
 - `POST /api/v1/orders` — Create order (authenticated)
 - `POST /api/v1/orders/:id/cancel` — Cancel order (authenticated)
 
+## What Was Completed
+
+### Bugs Fixed (`EventsController`)
+
+1. **SQL Injection (Critical)** — Replaced raw string interpolation in the `search` query with parameterized bind variables. Verified with before/after curl proof (see `review.md`).
+2. **N+1 Query (High)** — Added `.includes(:user, :ticket_tiers)` to the events index query, reducing 1+N+N queries down to 3.
+3. **Missing Pagination (Medium)** — Added `limit`/`offset` params to bound response size and prevent unbounded queries.
+4. **Authorization on Update/Delete (High)** — Scoped `update` and `destroy` to `current_user.events` so only the event organizer can modify or delete their own events.
+
+### Feature Added
+
+5. **Bookmarks** — Full feature with model, migration (unique constraint on `user_id + event_id`), controller, routes, and tests:
+   - Attendees can create/remove bookmarks on events
+   - Organizers can view bookmark counts for their own events
+   - Authorization enforced per role, duplicate bookmarks return 422
+
+### Test Coverage
+
+- Events controller: SQL injection prevention, N+1 query count, pagination, authorization
+- Bookmarks controller: happy paths for create/delete/index, duplicates, unauthorized access
+- Bookmark model: uniqueness validation at model and database level
+
+---
+
+## What I Would Do Next
+
+Three issues were identified during review but not yet fixed due to time constraints:
+
+### Issue 1 — Broken Access Control on Orders (Critical)
+
+**File:** `app/controllers/api/v1/orders_controller.rb`, lines 6 and 21
+
+The `index` action returns `Order.all` — every user sees every order in the system. The `show` action uses `Order.find(params[:id])` with no ownership check, and `cancel` does the same. Any authenticated user can view or cancel any other user's order.
+
+**How I would fix it:** Scope all order queries to `current_user.orders`. For `index`: `current_user.orders.order(created_at: :desc)`. For `show` and `cancel`: `current_user.orders.find_by(id: params[:id])` with a 404 response when nil. Add tests for an attendee trying to view/cancel another user's order.
+
+### Issue 2 — Race Condition in Ticket Reservation (High)
+
+**File:** `app/models/ticket_tier.rb`, `reserve_tickets!` method
+
+The `reserve_tickets!` method reads `available_quantity`, checks it, then increments `sold_count` and saves — a classic TOCTOU (time-of-check-time-of-use) race. Two concurrent orders for the last ticket can both pass the check, overselling inventory.
+
+**How I would fix it:** Use a database-level atomic update with an optimistic locking approach:
+
+```ruby
+def reserve_tickets!(count)
+  rows = self.class.where(id: id)
+    .where("quantity - sold_count >= ?", count)
+    .update_all("sold_count = sold_count + #{count.to_i}")
+  raise "Not enough tickets available" if rows == 0
+  reload
+end
+```
+
+This makes the read-check-write a single atomic SQL statement — no two transactions can oversell. Add a test that simulates concurrent reservations (e.g., using threads or `ActiveRecord::Base.connection_pool`).
+
+### Issue 3 — Missing Authorization on Events CRUD (High)
+
+**File:** `app/controllers/api/v1/events_controller.rb`, `create` action
+
+The `create` action allows any authenticated user (including attendees) to create events. While `update` and `destroy` are now scoped to the organizer, event creation should be restricted to users with the `organizer` role.
+
+**How I would fix it:** Add a role check at the top of `create`:
+
+```ruby
+def create
+  unless current_user.organizer?
+    return render json: { error: "Only organizers can create events" }, status: :forbidden
+  end
+  # ... existing logic
+end
+```
+
+Add tests: organizer creates event → 201, attendee creates event → 403.
+
 ## Tech Stack
 
 - Ruby 3.2.2 / Rails 7.1
