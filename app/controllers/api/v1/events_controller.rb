@@ -4,10 +4,13 @@ module Api
       skip_before_action :authenticate_user!, only: [:index, :show]
 
       def index
-        events = Event.published.upcoming
+        limit = params[:limit].to_i || 10
+        offset = params[:offset].to_i || 0
+
+        events = Event.published.upcoming.includes(:user, :ticket_tiers)
 
         if params[:search].present?
-          events = events.where("title LIKE '%#{params[:search]}%' OR description LIKE '%#{params[:search]}%'")
+          events = events.where("title ILIKE :search OR description ILIKE :search", search: "%#{params[:search]}%")
         end
 
         if params[:category].present?
@@ -18,7 +21,7 @@ module Api
           events = events.where(city: params[:city])
         end
 
-        events = events.order(params[:sort_by] || "starts_at ASC")
+        events = events.order(params[:sort_by] || "starts_at ASC").limit(limit).offset(offset)
 
         render json: events.map { |event|
           {
@@ -87,7 +90,10 @@ module Api
       end
 
       def update
-        event = Event.find(params[:id])
+        event = current_user.events.find_by(id: params[:id])
+        if event.nil?
+          return render json: { error: "Event not found" }, status: :not_found
+        end
 
         if event.update(event_params)
           render json: event
@@ -97,7 +103,11 @@ module Api
       end
 
       def destroy
-        event = Event.find(params[:id])
+        event = current_user.events.find_by(id: params[:id])
+        if event.nil?
+          return render json: { error: "Event not found" }, status: :not_found
+        end
+
         event.destroy
         head :no_content
       end
